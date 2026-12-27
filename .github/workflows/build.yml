@@ -1,0 +1,120 @@
+name: Build Android (private source)
+
+# Builds run here because public-repo Actions minutes are free.
+# App source, signing material and ad IDs live ONLY in the private repo
+# tlsgusdlf33/G9 and are checked out at build time with G9_TOKEN.
+# Nothing built here is published from this repo: no artifacts, no releases.
+# Finished APK/AAB files are sent back to the private repo's Releases
+# (only the newest release is kept). Workflow run records are deleted
+# automatically; the current run remains and is deleted on the next build.
+# Never delete: this workflow, guard, privacy.html, app-ads.txt, app-config.
+
+on:
+  workflow_dispatch:
+    inputs:
+      private_ref:
+        description: "Private repo branch/tag to build"
+        required: false
+        default: "main"
+      release_tag:
+        description: "Release tag in private repo (blank = build-YYYYMMDD-HHMM)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: android-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - name: Check out public build-runner repo
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Guard - no app source or signing material in public repo
+        run: bash .github/scripts/guard.sh
+
+      - name: Check out private app repo
+        uses: actions/checkout@v4
+        with:
+          repository: tlsgusdlf33/G9
+          ref: ${{ inputs.private_ref || 'main' }}
+          token: ${{ secrets.G9_TOKEN }}
+          path: private-app
+          persist-credentials: false
+
+      - name: Set up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Build APK and AAB
+        working-directory: private-app
+        run: |
+          bash scripts/build-android.sh > build.log 2>&1 || {
+            echo "::error::Build failed. Last lines of the build log:"
+            tail -n 40 build.log
+            exit 1
+          }
+          ls -la dist-release
+
+      - name: Send APK/AAB to private repo release
+        env:
+          GH_TOKEN: ${{ secrets.G9_TOKEN }}
+          RELEASE_TAG_INPUT: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          tag="${RELEASE_TAG_INPUT:-}"
+          if [ -z "$tag" ]; then
+            tag="build-$(date -u +%Y%m%d-%H%M)"
+          fi
+          echo "Release tag: $tag"
+          if gh release view "$tag" --repo tlsgusdlf33/G9 >/dev/null 2>&1; then
+            gh release upload "$tag" private-app/dist-release/* \
+              --repo tlsgusdlf33/G9 --clobber
+          else
+            gh release create "$tag" private-app/dist-release/* \
+              --repo tlsgusdlf33/G9 \
+              --title "$tag" \
+              --notes "Android build from private source. APK/AAB attached."
+          fi
+
+      - name: Prune old private releases (keep newest only)
+        env:
+          GH_TOKEN: ${{ secrets.G9_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release list --repo tlsgusdlf33/G9 --limit 50 \
+            --json tagName,createdAt \
+            --jq 'sort_by(.createdAt) | reverse | .[1:][] | .tagName' |
+          while read -r old; do
+            [ -n "$old" ] || continue
+            echo "Deleting old release: $old"
+            gh release delete "$old" --repo tlsgusdlf33/G9 --yes --cleanup-tag
+          done
+
+      - name: Delete previous workflow runs
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          gh api "repos/$REPO/actions/runs?per_page=100" \
+            --jq ".workflow_runs[] | select(.id != $CURRENT_RUN_ID) | .id" |
+          while read -r run_id; do
+            [ -n "$run_id" ] || continue
+            echo "Deleting workflow run: $run_id"
+            gh api -X DELETE "repos/$REPO/actions/runs/$run_id" || true
+          done
+          echo "Current run $CURRENT_RUN_ID remains and will be deleted on the next build."
